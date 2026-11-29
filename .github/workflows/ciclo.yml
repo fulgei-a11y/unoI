@@ -12,9 +12,10 @@ on:
         required: false
         default: "0"
       tipo:
-        description: "subito = pubblica adesso; automatico = solo controllo dell'orario"
-        required: false
-        default: "subito"
+        description: "automatico = solo controllo dell'orario (come Cloudflare); subito = pubblica adesso"
+        type: choice
+        options: [automatico, subito]
+        default: automatico
 
 permissions:
   contents: write
@@ -42,7 +43,7 @@ jobs:
           TIPO: ${{ github.event.inputs.tipo }}
           SEME: ${{ secrets.PASSWORD_NUOVA || secrets.CHIAVE }}
         run: |
-          if [ "$EVENTO" = "workflow_dispatch" ] && [ "${TIPO:-subito}" != "automatico" ]; then
+          if [ "$EVENTO" = "workflow_dispatch" ] && [ "${TIPO:-automatico}" = "subito" ]; then
             echo "fare=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           # ultima pubblicazione: data del commit del sito
