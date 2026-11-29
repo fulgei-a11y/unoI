@@ -2,14 +2,19 @@ name: Aggiornamento
 
 on:
   schedule:
-    - cron: "17 5 * * *"
-    - cron: "17 16 * * *"
+    # solo controlli: l'orario vero di pubblicazione è casuale e lo sceglie il job "controlla"
+    - cron: "7 1-4 * * *"
+    - cron: "7 12-18 * * *"
   workflow_dispatch:
     inputs:
       settimana:
         description: "Edizione settimanale (1 = sì)"
         required: false
         default: "0"
+      tipo:
+        description: "subito = pubblica adesso; automatico = solo controllo dell'orario"
+        required: false
+        default: "subito"
 
 permissions:
   contents: write
@@ -26,7 +31,7 @@ concurrency:
 jobs:
   controlla:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 75
     outputs:
       fare: ${{ steps.c.outputs.fare }}
     steps:
@@ -34,21 +39,51 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENTO: ${{ github.event_name }}
-          ORARIO: ${{ github.event.schedule }}
+          TIPO: ${{ github.event.inputs.tipo }}
+          SEME: ${{ secrets.PASSWORD_NUOVA || secrets.CHIAVE }}
         run: |
-          if [ "$EVENTO" != "schedule" ]; then echo "fare=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if [ "$ORARIO" = "17 5 * * *" ]; then
-            INIZIO=$(date -u +%Y-%m-%dT05:00:00Z)
-          elif [ "$(date -u +%H)" -lt 16 ]; then
-            INIZIO=$(date -u -d yesterday +%Y-%m-%dT16:00:00Z)
-          else
-            INIZIO=$(date -u +%Y-%m-%dT16:00:00Z)
+          if [ "$EVENTO" = "workflow_dispatch" ] && [ "${TIPO:-subito}" != "automatico" ]; then
+            echo "fare=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          N=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/ciclo.yml/runs" \
-                -f status=success -f "created=>=$INIZIO" --jq '.total_count' 2>/dev/null) || N=0
-          if [ "${N:-0}" -gt 0 ]; then echo "fare=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          echo "fare=true" >> "$GITHUB_OUTPUT"
-          sleep "$(shuf -i 0-2400 -n 1)"
+          # ultima pubblicazione: data del commit del sito
+          export ULTIMA=$(gh api "repos/$GITHUB_REPOSITORY/commits/gh-pages" --jq '.commit.committer.date' 2>/dev/null || true)
+          # due pubblicazioni al giorno a orari casuali, diversi ogni giorno e non prevedibili da fuori
+          # (dipendono dalla password): la prima tra le 4 e le 6, la seconda tra le 15 e le 20, ora italiana
+          read -r FARE ATTESA < <(python3 - <<'PY'
+          import datetime as dt, hashlib, os
+          from zoneinfo import ZoneInfo
+          R = ZoneInfo("Europe/Rome")
+          now = dt.datetime.now(R)
+          oggi = now.date()
+          mid = dt.datetime.combine(oggi, dt.time(0, 0), R)
+          seme = os.environ.get("SEME") or "uno"
+          def at(tag, da, a):
+              h = hashlib.sha256(f"{seme}|{oggi.isoformat()}|{tag}".encode()).digest()
+              return mid + dt.timedelta(minutes=da + int.from_bytes(h[:4], "big") % (a - da))
+          try:
+              ultima = dt.datetime.fromisoformat(os.environ.get("ULTIMA", "").replace("Z", "+00:00")).astimezone(R)
+          except Exception:
+              ultima = None
+          fatto = lambda da: ultima is not None and ultima >= da
+          # (momento scelto, fino a quando recuperarlo, già fatta?)
+          uscite = [
+              (at("1", 4 * 60, 6 * 60), mid + dt.timedelta(hours=15), fatto(mid)),
+              (at("2", 15 * 60, 20 * 60), mid + dt.timedelta(hours=24), fatto(mid + dt.timedelta(hours=15))),
+          ]
+          ora = [t for t, fine, f in uscite if not f and t <= now < fine]
+          vicine = sorted(t for t, fine, f in uscite if not f and now < t <= now + dt.timedelta(minutes=60))
+          if ora:
+              print("true 0")
+          elif vicine:
+              print("true", int((vicine[0] - now).total_seconds()))
+          else:
+              print("false 0")
+          PY
+          )
+          echo "fare=$FARE" >> "$GITHUB_OUTPUT"
+          case "$ATTESA" in ''|*[!0-9]*) ATTESA=0 ;; esac
+          [ "$FARE" = true ] && [ "$ATTESA" -gt 0 ] && [ "$ATTESA" -le 3600 ] && sleep "$ATTESA"
+          exit 0
 
   lavoro:
     needs: controlla
@@ -62,26 +97,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - id: m
-        run: echo "m=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
-
-      - id: r
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
-        with:
-          path: ~/.cache/tts.bin
-          key: e-${{ steps.m.outputs.m }}
-          restore-keys: e-
-
-      - name: Apri cache
-        env:
-          CHIAVE: ${{ secrets.CHIAVE }}
-        run: |
-          mkdir -p ~/.cache/tts
-          [ -n "$CHIAVE" ] && [ -s ~/.cache/tts.bin ] || exit 0
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:CHIAVE -in ~/.cache/tts.bin | tar -xz -C ~/.cache/tts \
-            || { rm -rf ~/.cache/tts; mkdir -p ~/.cache/tts; }
-          rm -f ~/.cache/tts.bin
-
       - name: Esegui
         env:
           SEGRETI: ${{ toJSON(secrets) }}
@@ -89,24 +104,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SETTIMANA: ${{ github.event.inputs.settimana }}
         run: |
-          CHIAVE=$(python3 -c 'import json,os;print(json.loads(os.environ["SEGRETI"]).get("CHIAVE",""))')
-          [ -n "$CHIAVE" ] || { echo "Manca il segreto CHIAVE."; exit 1; }
-          echo "::add-mask::$CHIAVE"
-          export CHIAVE
+          # cambio password: con il segreto PASSWORD_NUOVA presente si apre con quella (o con CHIAVE, se i dati
+          # sono ancora cifrati con la vecchia) e da qui in poi tutto si cifra con la nuova
+          segreto() { python3 -c 'import json,os,sys;print(json.loads(os.environ["SEGRETI"]).get(sys.argv[1],""))' "$1"; }
+          CHIAVE=$(segreto CHIAVE)
+          NUOVA=$(segreto PASSWORD_NUOVA)
+          [ -n "$CHIAVE$NUOVA" ] || { echo "Manca il segreto CHIAVE."; exit 1; }
+          [ -n "$CHIAVE" ] && echo "::add-mask::$CHIAVE"
+          [ -n "$NUOVA" ] && echo "::add-mask::$NUOVA"
           ORA=$(date -u +%Y-%m-%dT%H:%M:%S+0000)
           export GIT_AUTHOR_DATE="$ORA" GIT_COMMITTER_DATE="$ORA"
           git fetch -q --depth=1 origin dati || { echo "Branch dati non raggiungibile."; exit 1; }
           git show FETCH_HEAD:dati.bin > dati.bin
           mkdir -p w
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:CHIAVE -in dati.bin | tar -xz -C w \
+          apri() { [ -n "$1" ] && P="$1" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:P -in dati.bin | tar -xz -C w; }
+          apri "$NUOVA" 2>/dev/null || { rm -rf w; mkdir -p w; apri "$CHIAVE"; } \
             || { echo "Decifratura non riuscita (chiave errata o dati corrotti)."; exit 1; }
+          export CHIAVE="${NUOVA:-$CHIAVE}"
           cd w
           bash tools/esegui.sh > uscita.txt 2>&1 && echo "Fatto." || { echo "Non riuscito."; exit 1; }
 
       - name: Registro
         if: always()
         env:
-          CHIAVE: ${{ secrets.CHIAVE }}
+          CHIAVE: ${{ secrets.PASSWORD_NUOVA || secrets.CHIAVE }}
         run: |
           [ -n "$CHIAVE" ] || exit 0
           F=$(ls w/registro.txt w/uscita.txt 2>/dev/null) || true
@@ -124,17 +145,3 @@ jobs:
       - name: Avvisi
         run: |
           if [ -s avvisi.txt ] || [ -s w/avvisi.txt ]; then echo "::error::Avvisi"; exit 1; fi
-
-      - name: Chiudi cache
-        if: steps.r.outputs.cache-hit != 'true'
-        env:
-          CHIAVE: ${{ secrets.CHIAVE }}
-        run: |
-          [ -n "$CHIAVE" ] && [ -d ~/.cache/tts ] || exit 0
-          tar -cz -C ~/.cache/tts . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:CHIAVE -out ~/.cache/tts.bin
-
-      - if: steps.r.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
-        with:
-          path: ~/.cache/tts.bin
-          key: e-${{ steps.m.outputs.m }}
